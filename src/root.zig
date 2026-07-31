@@ -4,6 +4,11 @@ const typeset = @import("set.zig");
 
 const Allocator = std.mem.Allocator;
 
+/// for use with .query only
+pub const Const = struct {
+    C: type,
+};
+
 pub const Entity = packed struct(u64) {
     generation: u16,
     id: u48,
@@ -77,38 +82,46 @@ pub const WorldBuilder = struct {
         }};
     }
 
-    fn resolveName(comptime self: WorldBuilder, comptime component: anytype) struct {type, usize} {
+    fn resolveName(comptime self: WorldBuilder, comptime component: anytype) struct {type, usize, bool} {
         switch (@typeInfo(@TypeOf(component))) {
             .enum_literal => {
                 return for (self.sparse_set_components, 0..) |comp_def, i| {
                     if (comp_def.name) |name| {
                         if (name != component) continue;
 
-                        return .{comp_def.T, i};
+                        return .{comp_def.T, i, false};
                     }
                 } else @compileError("Didn't find component name");
+            },
+            .@"struct" => {
+                if (!std.meta.eql(@TypeOf(component), Const)) @compileError("Expected component to be a Const type");
+
+                const res = resolveName(self, component.C);
+                return .{res.@"0", res.@"1", res.@"2"};
             },
             .@"type" => return for (self.sparse_set_components, 0..) |comp_def, i| {
                 if (comp_def.T != component) continue;
 
-                return .{component, i};
+                return .{component, i, false};
             },
             else => @compileError("unsupported component query in tuple"),
         }
     }
 
-    fn resolveNames(comptime self: WorldBuilder, comptime components: anytype) struct { [GetTupleLength(components)]type, [GetTupleLength(components)]usize } {
+    fn resolveNames(comptime self: WorldBuilder, comptime components: anytype) struct { [GetTupleLength(components)]type, [GetTupleLength(components)]usize, [GetTupleLength(components)]bool } {
         const length = GetTupleLength(components);
         var types: [length]type = undefined;
         var indices: [length]usize = undefined;
+        var consts: [length]bool = undefined;
 
         for (components, 0..) |c, i| {
             const resolved = resolveName(self, c);
             types[i] = resolved.@"0";
             indices[i] = resolved.@"1";
+            consts[i] = resolved.@"2";
         }
 
-        return .{types, indices};
+        return .{types, indices, consts};
     }
 
     pub fn Finalize(comptime b: WorldBuilder) type {
@@ -251,7 +264,7 @@ pub const WorldBuilder = struct {
             }
 
             fn MakeQueryIterator(components: anytype) type {
-                const types, const indices = b.resolveNames(components);
+                const types, const indices, const consts = b.resolveNames(components);
                 var names: []const []const u8 = &.{};
                 var anon_count: usize = 0;
 
@@ -264,11 +277,11 @@ pub const WorldBuilder = struct {
                     }
                 }
 
-                return QueryIterator(names, &types);
+                return QueryIterator(names, &types, &consts);
             }
 
             pub fn query(self: *Self, components: anytype) MakeQueryIterator(components) {
-                const types, const indices = comptime b.resolveNames(components);
+                const types, const indices, _ = comptime b.resolveNames(components);
 
                 var sparse_sets: StaticSparseSetPtrs(types) = undefined;
                 inline for (sparse_sets, 0..) |_, i| {
@@ -315,12 +328,13 @@ pub const WorldBuilder = struct {
     }
 };
 
-fn QueryIterator(comptime names: []const []const u8, comptime types: []const type) type {
+fn QueryIterator(comptime names: []const []const u8, comptime types: []const type, comptime consts: []const bool) type {
     const full_names = &[_][]const u8{ "entity" } ++ names;
     const full_types = comptime blk: {
         var tmp_types: []const type = &.{Entity};
-        for (types) |t| {
-            tmp_types = tmp_types ++ &[_]type{*t};
+
+        for (types, 0..) |t, i| {
+            tmp_types = tmp_types ++ &[_]type{if (consts[i]) *const t else *t};
         }
         break :blk tmp_types;
     };
@@ -1114,4 +1128,60 @@ test "naming - reduceEntityTyped" {
     try std.testing.expectEqual(e.id, reduced.id);
     try std.testing.expect(world.static_sparse_sets.@"0".has(e.erase(), false));
     try std.testing.expect(!world.static_sparse_sets.@"1".has(e.erase(), false));
+}
+
+// --- Query tests ---
+
+test "query - empty world" {
+    const World = TestWorldType(.{u32});
+    var world = try World.init(std.testing.allocator);
+    defer world.deinit();
+
+    var q = world.query(.{u32});
+    try std.testing.expect(q.next() == null);
+}
+
+test "query - basic" {
+    const World = TestWorldType(.{ u32, u64, bool });
+    var world = try World.init(std.testing.allocator);
+    defer world.deinit();
+
+    const a = try world.createEntity(.{ u32, u64 }, .{ 10, 100 });
+    const b = try world.createEntity(.{ u32, u64, bool }, .{ 20, 200, true });
+    _ = try world.createEntity(.{bool}, .{false});
+
+    var q = world.query(.{ u32, u64 });
+    var count: usize = 0;
+    while (q.next()) |item| {
+        if (item.entity == a.erase()) {
+            try std.testing.expectEqual(@as(u32, 10), item.@"0".*);
+            try std.testing.expectEqual(@as(u64, 100), item.@"1".*);
+        } else if (item.entity == b.erase()) {
+            try std.testing.expectEqual(@as(u32, 20), item.@"0".*);
+            try std.testing.expectEqual(@as(u64, 200), item.@"1".*);
+        } else {
+            return error.TestUnexpectedResult;
+        }
+        count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), count);
+}
+
+test "query - const modifier" {
+    const World = TestWorldType(.{ u32, u64 });
+    var world = try World.init(std.testing.allocator);
+    defer world.deinit();
+
+    _ = try world.createEntity(.{ u32, u64 }, .{ 5, 50 });
+
+    var q = world.query(.{ Const{.C = u32}, u64 });
+    const item = q.next() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(q.next() == null);
+    try std.testing.expectEqual(@as(u48, 0), item.entity.id);
+
+    // const component yields a *const pointer; the unmodified one stays mutable
+    const c32: *const u32 = item.@"0";
+    try std.testing.expectEqual(@as(u32, 5), c32.*);
+    const c64: *u64 = item.@"1";
+    try std.testing.expectEqual(@as(u64, 50), c64.*);
 }
